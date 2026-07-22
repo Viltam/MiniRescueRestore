@@ -1,0 +1,241 @@
+#!/bin/sh
+
+##############################################################################
+#  DiskRestore v1.6 — Silent Auto Restore
+#  Based on MiniRescue v1.4 proven restore logic
+##############################################################################
+
+# ── 等待设备就绪（init 启动早期 USB 可能未准备好） ──
+for i in 1 2 3 4 5; do
+    if [ -d /mnt/data/images ] && [ -b /dev/sda ]; then
+        break
+    fi
+    sleep 2
+done
+
+IMGDIR=/mnt/data/images
+LOGDIR=/mnt/data/logs
+mkdir -p "$LOGDIR"
+LOG_FILE="$LOGDIR/restore_$(date +%Y%m%d_%H%M%S).log"
+touch "$LOG_FILE"
+log() { echo "[$(date +%H:%M:%S)] $*" >> "$LOG_FILE"; }
+
+echoc() { command printf '%b\n' "$*"; }
+
+RST='\033[0m'   BOLD='\033[1m'   BLINK='\033[5m'
+GRN='\033[0;32m' YEL='\033[1;33m' CYN='\033[0;36m'
+RED='\033[0;31m' WHT='\033[1;37m' BLK='\033[40m'
+
+get_base_disk() {
+    local dev="$1"
+    case "$dev" in
+        /dev/nvme*n*p*) echo "$dev" | sed 's/p[0-9]*$//' ;;
+        /dev/sd*[0-9])  echo "$dev" | sed 's/[0-9]*$//' ;;
+        /dev/vd*[0-9])  echo "$dev" | sed 's/[0-9]*$//' ;;
+        /dev/hd*[0-9])  echo "$dev" | sed 's/[0-9]*$//' ;;
+        /dev/mmcblk*p*) echo "$dev" | sed 's/p[0-9]*$//' ;;
+        *) echo "$dev" ;;
+    esac
+}
+
+get_disk_size() {
+    local dev="$1" name
+    [ -b "$dev" ] || { echo "0"; return; }
+    name=$(basename "$dev")
+    if [ -f "/sys/block/$name/size" ]; then
+        echo $(($(cat "/sys/block/$name/size") * 512))
+    else
+        echo "0"
+    fi
+}
+
+show_spinner() {
+    local pid="$1" name="$2"
+    local spin='-\|/'
+    local i=0
+    while kill -0 "$pid" 2>/dev/null; do
+        i=$(( (i+1) % 4 ))
+        printf "\r  ${GRN}Restoring${RST} ${CYN}%s${RST} ... %s" "$name" "${spin:$i:1}"
+        sleep 1
+    done
+    printf "\r  ${GRN}Restoring${RST} ${CYN}%s${RST} ... ${GRN}done${RST}   \n" "$name"
+}
+
+# ── 查找镜像 ──
+IMG=""
+for d in /mnt/data/images /mnt/data /mnt; do
+    for f in "$d"/*.img.gz; do
+        [ -f "$f" ] || continue
+        IMG="$f"
+        break 2
+    done
+done
+
+# ── 无镜像 ──
+if [ -z "$IMG" ] || [ ! -f "$IMG" ]; then
+    while true; do
+        clear
+        echoc ""
+        echoc ""
+        echoc "  ${RED}${BLK}  ╔══════════════════════════════════════════════════════╗  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║           ${BLINK}▓▓▓  ERROR - NO IMAGES  ▓▓▓${RST}${RED}${BLK}            ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║     Place a .img.gz in /mnt/data/images/             ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║              and reboot to retry.                  ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ╚══════════════════════════════════════════════════════╝  ${RST}"
+        echoc ""
+        echoc ""
+        sleep 2
+    done
+fi
+
+# ── 查找目标盘 ──
+BOOT_DEV=$(mount | grep "/mnt/data " | head -1 | awk '{print $1}')
+BOOT_DISK=$(get_base_disk "$BOOT_DEV")
+
+TARGET=""
+for d in /dev/sd? /dev/nvme?n? /dev/hd? /dev/vd? /dev/mmcblk?; do
+    [ -b "$d" ] || continue
+    name=$(basename "$d")
+    echo "$name" | grep -q "^loop" && continue
+    [ -n "$BOOT_DISK" ] && echo "/dev/$name" | grep -q "^$BOOT_DISK" && continue
+    TARGET="$d"
+    break
+done
+
+if [ -z "$TARGET" ] || [ ! -b "$TARGET" ]; then
+    while true; do
+        clear
+        echoc ""
+        echoc ""
+        echoc "  ${RED}${BLK}  ╔══════════════════════════════════════════════════════╗  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║         ${BLINK}▓▓▓  ERROR - NO TARGET DISK  ▓▓▓${RST}${RED}${BLK}          ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║        No writable disk found.                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║              Check hardware and reboot.             ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ╚══════════════════════════════════════════════════════╝  ${RST}"
+        echoc ""
+        echoc ""
+        sleep 2
+    done
+fi
+
+# ── 获取解压后大小 ──
+DECOMPRESSED_SIZE=$(gunzip -l "$IMG" 2>/dev/null | tail -1 | awk '{print $2}')
+echo "$DECOMPRESSED_SIZE" | grep -qE '^[0-9]+$' || DECOMPRESSED_SIZE=0
+log "Image: $IMG"
+log "Decompressed size: $DECOMPRESSED_SIZE bytes"
+
+# ── 目标盘容量检查 ──
+TARGET_SIZE=$(get_disk_size "$TARGET")
+log "Target: $TARGET ($TARGET_SIZE bytes)"
+
+if [ "$DECOMPRESSED_SIZE" -gt 0 ] && [ "$TARGET_SIZE" -gt 0 ] && [ "$DECOMPRESSED_SIZE" -gt "$TARGET_SIZE" ]; then
+    log "Target too small"
+    while true; do
+        clear
+        echoc ""
+        echoc ""
+        echoc "  ${RED}${BLK}  ╔══════════════════════════════════════════════════════╗  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║      ${BLINK}▓▓▓  ERROR - DISK TOO SMALL  ▓▓▓${RST}${RED}${BLK}           ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║      Image: $DECOMPRESSED_SIZE bytes               ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║      Disk:  $TARGET_SIZE bytes                     ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║      Replace with larger disk and reboot.          ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ╚══════════════════════════════════════════════════════╝  ${RST}"
+        echoc ""
+        echoc ""
+        sleep 2
+    done
+fi
+
+# ── 安全卸载 ──
+for mnt in $(mount | grep "^$TARGET" | awk '{print $1}'); do
+    umount "$mnt" 2>/dev/null || true
+done
+
+# ── 显示恢复信息 ──
+clear
+echoc ""
+echoc "  ${CYN}╔══════════════════════════════════════════════════════╗${RST}"
+echoc "  ${CYN}║       ${WHT}DiskRestore${CYN}                                    ║${RST}"
+echoc "  ${CYN}║       ${BOLD}v1.6 | Silent Auto Restore${CYN}                     ║${RST}"
+echoc "  ${CYN}╚══════════════════════════════════════════════════════╝${RST}"
+echoc ""
+echoc "  ${YEL}Image:${RST}  $(basename "$IMG") ($(ls -lh "$IMG" | awk '{print $5}'))"
+echoc "  ${YEL}Target:${RST} ${RED}$TARGET${RST} ($TARGET_SIZE bytes)"
+if [ "$DECOMPRESSED_SIZE" -gt 0 ]; then
+    echoc "  ${YEL}Decompressed:${RST} $DECOMPRESSED_SIZE bytes"
+fi
+echoc ""
+echoc "  ${GRN}[*] Restoring...${RST}"
+
+log "Start restore $IMG -> $TARGET"
+
+# ── 恢复: 完全采用 MiniRescue v1.4 的 proven 逻辑 ──
+# 关键修复:
+# 1. 去掉 gzip 的 2>> 重定向（避免 USB I/O 竞争和文件描述符问题）
+# 2. 不使用 local 在 if 块内定义变量（避免 busybox sh 作用域问题）
+# 3. 整个管道放在后台子 shell 中
+# 4. 如果 DECOMPRESSED_SIZE=0，pv 不带 -s
+
+rc=0
+pid=""
+
+if command -v pv >/dev/null 2>&1; then
+    if [ "$DECOMPRESSED_SIZE" -gt 0 ]; then
+        (gunzip -c "$IMG" | pv -s "$DECOMPRESSED_SIZE" -ptrb | dd of="$TARGET" bs=4M conv=fsync) &
+        pid=$!
+        wait "$pid"
+        rc=$?
+    else
+        (gunzip -c "$IMG" | pv -ptrb | dd of="$TARGET" bs=4M conv=fsync) &
+        pid=$!
+        wait "$pid"
+        rc=$?
+    fi
+else
+    (gunzip -c "$IMG" | dd of="$TARGET" bs=4M conv=fsync) &
+    pid=$!
+    show_spinner "$pid" "$(basename "$IMG")"
+    wait "$pid"
+    rc=$?
+fi
+
+log "Restore done (exit=$rc)"
+sync
+
+# ── 恢复失败 ──
+if [ $rc -ne 0 ]; then
+    log "Restore FAILED"
+    while true; do
+        clear
+        echoc ""
+        echoc ""
+        echoc "  ${RED}${BLK}  ╔══════════════════════════════════════════════════════╗  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║         ${BLINK}▓▓▓  RESTORE FAILURE  ▓▓▓${RST}${RED}${BLK}               ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║          Exit code: $rc                              ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║     Check image integrity and disk health.           ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║              Power cycle to retry.                   ║  ${RST}"
+        echoc "  ${RED}${BLK}  ║                                                      ║  ${RST}"
+        echoc "  ${RED}${BLK}  ╚══════════════════════════════════════════════════════╝  ${RST}"
+        echoc ""
+        echoc ""
+        sleep 2
+    done
+fi
+
+echoc ""
+echoc "  ${GRN}[OK] Restore complete!${RST}"
+echoc "  ${YEL}Syncing disks...${RST}"
+sync; sync
+sleep 3
+sync; poweroff -f

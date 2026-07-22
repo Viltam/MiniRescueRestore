@@ -1,0 +1,126 @@
+#!/bin/sh
+##############################################################################
+#  DiskRestore — 自动恢复专用版
+#  递归查找 *.img.gz → 列出非启动磁盘 → 自动恢复 → 关机
+##############################################################################
+
+R='\033[0;31m'    G='\033[0;32m'    Y='\033[1;33m'
+C='\033[0;36m'    B='\033[1;34m'    W='\033[1;37m'
+N='\033[0m'       D='\033[2m'
+
+echoc() { command printf '%b\n' "$*"; }
+
+if ! tty >/dev/null 2>&1; then
+    for t in /dev/tty1 /dev/tty0 /dev/console; do
+        [ -c "$t" ] || continue
+        exec < "$t" > "$t" 2>&1; break
+    done 2>/dev/null
+fi
+
+DD_OPTS="conv=fsync"
+dd --help 2>&1 | grep -q progress && DD_OPTS="status=progress conv=fsync"
+
+clear_screen() { printf "\033c"; }
+
+clear_screen
+echoc ""
+echoc "  ${C}╔═══════════════════════════════════════════════╗${N}"
+echoc "  ${C}║     ${W}DiskRestore — Auto Restore${C}                ║${N}"
+echoc "  ${C}║     ${D}v1.0 | RAM Mode${C}                        ║${N}"
+echoc "  ${C}╚═══════════════════════════════════════════════╝${N}"
+echoc ""
+
+# ═══════════════════════════════════════════════════════════
+#  1. 递归查找备份文件
+# ═══════════════════════════════════════════════════════════
+IMGDIR=/mnt/data/images
+echoc "  ${Y}[1/3] Searching for *.img.gz...${N}"
+
+IMG=$(find "$IMGDIR" -name "*.img.gz" -type f 2>/dev/null | head -1 | tr -d '\n\r')
+
+if [ -z "$IMG" ] || [ ! -f "$IMG" ]; then
+    echoc "  ${R}No backup file (*.img.gz) found in $IMGDIR${N}"
+    echoc "  Entering shell..."
+    exec /bin/sh
+fi
+
+SIZE=$(ls -lh "$IMG" 2>/dev/null | awk '{print $5}')
+echoc "  Found: ${G}$(basename "$IMG")${N} (${C}$SIZE${N})"
+echoc ""
+
+# ═══════════════════════════════════════════════════════════
+#  2. 列出非启动磁盘供选择
+# ═══════════════════════════════════════════════════════════
+BOOT_DEV=$(mount | grep "/mnt/data " | head -1 | awk '{print $1}')
+BOOT_DISK=$(echo "$BOOT_DEV" | sed 's/[0-9]*$//')
+echoc "  ${Y}[2/3] Select target disk (U盘: ${D}$BOOT_DISK${N} excluded)${N}"
+echoc ""
+
+DISK_LIST=/tmp/.diskrestore_disks
+: > "$DISK_LIST"
+i=1
+
+for d in /dev/sd? /dev/nvme?n? /dev/hd? /dev/vd? /dev/mmcblk?; do
+    [ -b "$d" ] || continue
+    name=$(basename "$d")
+    echo "$name" | grep -q "^loop" && continue
+    # 排除 U 盘自身
+    [ "$d" = "$BOOT_DISK" ] && continue
+    sectors=$(cat "/sys/block/$name/size" 2>/dev/null || echo 0)
+    [ "$sectors" -lt 100000 ] && continue
+    bytes=$((sectors * 512))
+    if [ "$bytes" -ge 1073741824 ]; then
+        hr="$((bytes / 1073741824)).$(((bytes % 1073741824) * 10 / 1073741824))G"
+    elif [ "$bytes" -ge 1048576 ]; then
+        hr="$((bytes / 1048576))M"
+    else
+        hr="${sectors}s"
+    fi
+    model=$(cat "/sys/block/$name/device/model" 2>/dev/null | tr -d '\0' | xargs || echo "")
+    printf "  ${G}[%d]${N} /dev/%-8s ${C}%s${N}  %s\n" "$i" "$name" "$hr" "$model"
+    echo "/dev/$name" >> "$DISK_LIST"
+    i=$((i+1))
+done
+
+if [ ! -s "$DISK_LIST" ]; then
+    echoc "  ${R}No target disk found! Entering shell...${N}"
+    exec /bin/sh
+fi
+
+echoc ""
+printf "  ${C}Select target disk [1-%d]:${N} " $((i-1))
+read sel
+
+TARGET=""
+if echo "$sel" | grep -qE '^[0-9]+$'; then
+    TARGET=$(sed -n "${sel}p" "$DISK_LIST" 2>/dev/null)
+fi
+
+if [ -z "$TARGET" ] || [ ! -b "$TARGET" ]; then
+    echoc "  ${R}Invalid selection. Exiting.${N}"
+    exec /bin/sh
+fi
+
+# ═══════════════════════════════════════════════════════════
+#  3. 自动恢复（无确认步骤）
+# ═══════════════════════════════════════════════════════════
+echoc ""
+echoc "  ${Y}[3/3] Restoring...${N}"
+echoc "  Image: ${G}$(basename "$IMG")${N}"
+echoc "  Target: ${R}$TARGET${N}"
+echoc ""
+
+umount ${TARGET}* 2>/dev/null || true
+
+if command -v pv >/dev/null 2>&1; then
+    gzip -dc "$IMG" | pv -s $(stat -c%s "$IMG" 2>/dev/null || echo 0) 2>&1 | dd of="$TARGET" bs=4M $DD_OPTS 2>/dev/null
+else
+    gzip -dc "$IMG" | dd of="$TARGET" bs=4M $DD_OPTS
+fi
+
+sync
+echoc ""
+echoc "  ${G}[OK] Restore complete!${N}"
+echoc "  Powering off in 3 seconds..."
+sleep 3
+poweroff -f
